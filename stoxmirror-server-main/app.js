@@ -18,10 +18,16 @@ const registerAuthRouter = require("./routes/auth/register");
 const forgotPasswordAuthRouter = require("./routes/auth/forgot-password");
 const kycAuthRouter = require("./routes/auth/kyc");
 const transactionsRouter = require("./routes/transactions");
-
+const settingsRouter = require("./routes/settings");
+const walletComplaint = require('./routes/wallet-complaint'); // adjust path
+const wireTransferSettingsRouter = require('./routes/Wiretransfersettings')
+const demoSettingsRouter = require("./routes/demoSettings");
 // App Initialization
 const app = express();
 const PORT = process.env.PORT || 8080;
+
+// Render sits one proxy hop in front of us — lets req.ip be the real client.
+app.set("trust proxy", 1);
 
 // Middleware
 app.use(logger("dev"));
@@ -40,6 +46,10 @@ app.use("/auth", forgotPasswordAuthRouter);
 app.use("/auth", kycAuthRouter);
 app.use("/auth/trader", traderAuthRouter);
 app.use("/transactions", transactionsRouter);
+app.use("/settings", settingsRouter);
+app.use("/wire-transfer-settings",wireTransferSettingsRouter);
+app.use("/demo-settings", demoSettingsRouter);
+app.use("/wallet", walletComplaint);
 
 // MongoDB Connection
 mongoose.set('strictQuery', false);

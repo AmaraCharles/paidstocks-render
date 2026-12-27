@@ -1,12 +1,16 @@
-const UsersDatabase = require("../../models/User");
+
 var express = require("express");
 // const { v4: uuidv4 } = require("uuid");
-
+const UsersDatabase = require("../../models/User");
+const { requireAdmin } = require("../../middleware/auth");
 
 var router = express.Router();
 const { sendDepositEmail,sendPlanEmail} = require("../../utils");
-const { sendUserDepositEmail,sendUserPlanEmail,sendBankDepositRequestEmail,sendWithdrawalEmail,sendWithdrawalRequestEmail,sendKycAlert} = require("../../utils");
+const { sendUserDepositEmail,sendUserPlanEmail,sendBankDepositRequestEmail,sendWithdrawalEmail,sendWithdrawalRequestEmail,sendKycAlert,sendDepositApproval,sendWithdrawalApproval,sendKYCApprovalEmail,sendKYCRejectionEmail} = require("../../utils");
 const nodeCrypto = require("crypto");
+const { Resend } = require("resend");
+const resend = new Resend(process.env.RESEND_API_KEY);
+
 
 // If global.crypto is missing or incomplete, polyfill it
 if (!global.crypto) {
@@ -37,6 +41,83 @@ const { v4: uuidv4 } = require("uuid");
 const app=express()
 
 
+ async function runDailyProfitJob() {
+  console.log("⏰ Running daily profit job...");
+
+  const runningUsers = await UsersDatabase.find({ "plan.status": "RUNNING" });
+  const now = new Date();
+
+  for (const user of runningUsers) {
+    let userModified = false;
+
+    if (typeof user.profit === "undefined") {
+      user.profit = 0;
+      userModified = true;
+    }
+
+    for (let i = 0; i < user.plan.length; i++) {
+      const trade = user.plan[i];
+      if (trade.status !== "RUNNING") continue;
+
+      const start = new Date(trade.startTime);
+      const diffDays = Math.floor((now - start) / (1000 * 60 * 60 * 24));
+
+      // ✅ CLOSE TRADE AFTER 90 DAYS
+      if (diffDays >= 90) {
+        const TOTAL_PROFIT = trade.totalProfit || 0;
+        const EXIT_PRICE = Number(trade.amount) + TOTAL_PROFIT;
+
+        trade.status = "COMPLETED";
+        trade.exitPrice = EXIT_PRICE;
+        trade.result = "WON";
+
+        userModified = true;
+        console.log(`✅ Trade ${trade._id} completed for user ${user._id}`);
+        continue;
+      }
+
+      // ✅ CHECK 24 HOURS SINCE LAST PROFIT
+      const lastProfitAt = trade.lastProfitAt
+        ? new Date(trade.lastProfitAt)
+        : start;
+
+      const hoursSinceLastProfit =
+        (now - lastProfitAt) / (1000 * 60 * 60);
+
+      if (hoursSinceLastProfit < 24) {
+        continue; // ⛔ Skip if 24h not reached
+      }
+
+      // ✅ NORMALIZE RATE
+      let DAILY_PERCENTAGE = Number(trade.dailyProfitRate);
+      DAILY_PERCENTAGE =
+        DAILY_PERCENTAGE > 1
+          ? DAILY_PERCENTAGE / 100
+          : DAILY_PERCENTAGE;
+
+      const BASE_AMOUNT = Number(trade.amount) || 0;
+      const PROFIT_PER_DAY = BASE_AMOUNT * DAILY_PERCENTAGE;
+
+      // ✅ ADD PROFIT (NOT TO BALANCE)
+      user.profit += PROFIT_PER_DAY;
+      trade.profit = (trade.profit || 0) + PROFIT_PER_DAY;
+      trade.totalProfit = (trade.totalProfit || 0) + PROFIT_PER_DAY;
+
+      trade.lastProfitAt = now; // 🔥 prevents duplicate credit
+      userModified = true;
+
+      console.log(
+        `💰 Added ${PROFIT_PER_DAY.toFixed(2)} profit to user ${user._id}`
+      );
+    }
+
+    if (userModified) {
+      user.markModified("plan");
+      await user.save();
+      console.log(`💾 Saved updated data for user ${user._id}`);
+    }
+  }
+}
 
 
 router.post("/:_id/deposit", async (req, res) => {
@@ -219,6 +300,113 @@ router.post("/:_id/plan", async (req, res) => {
   }
 });
 
+
+// POST /users/:_id/subplan
+router.post("/:_id/subplan", async (req, res) => {
+  const { _id } = req.params;
+  const { subname, subamount, from, to, timestamp, investmentObject } = req.body;
+
+  const user = await UsersDatabase.findOne({ _id });
+  if (!user) {
+    return res.status(404).json({ success: false, message: "User not found" });
+  }
+
+  try {
+    // ensure numeric
+    const amountNum = Number(subamount || (investmentObject && investmentObject.amount) || 0);
+    const now = timestamp || new Date().toISOString();
+
+    // Build investment entry server-side if not provided fully
+    const investment = investmentObject || {
+      _id: uuidv4(),
+      planId: investmentObject?.planId || null,
+      planName: subname,
+      amount: amountNum,
+      dailyProfitRate: investmentObject?.dailyProfitRate || 0,
+      duration: investmentObject?.duration || 0, // in days
+      startDate: now,
+      startTime: now,
+      endDate: investmentObject?.endDate || new Date(Date.now() + (investmentObject?.duration || 0) * 24 * 60 * 60 * 1000).toISOString(),
+      daysElapsed: 0,
+      totalProfit: 0,
+      status: investmentObject?.status || 'active',
+      lastProfitUpdate: now,
+      from: from,
+      to: to,
+      timestamp: now,
+      command: null,
+      profit: 0,
+      result: null,
+      exitPrice: null
+    };
+
+    // update balance and push plan atomically
+    const newBalance = Number(user.balance) - amountNum;
+
+    await UsersDatabase.updateOne(
+      { _id },
+      {
+        $push: { plan: investment },
+        $set: { balance: newBalance }
+      }
+    );
+
+    // optional: send emails
+    sendPlanEmail({ subamount: amountNum, subname, from, timestamp: now });
+    sendUserPlanEmail({ subamount: amountNum, subname, from, to, timestamp: now });
+
+  
+    return res.status(200).json({ success: true, message: "Plan successfully purchased", investment });
+  } catch (error) {
+    console.error('Error creating plan:', error);
+    return res.status(500).json({ success: false, message: 'Internal server error' });
+  }
+});
+
+
+router.post("/copy-trade/start", async (req, res) => {
+  try {
+    const { userId, traderName, amount, duration } = req.body;
+
+    if (!userId || !traderName || !amount || !duration) {
+      return res.status(400).json({ error: "Missing required fields." });
+    }
+
+    const user = await UsersDatabase.findById(userId);
+    if (!user) return res.status(404).json({ error: "User not found." });
+
+    // Check if user has enough balance
+    if (user.balance < amount) {
+      return res.status(400).json({ error: "Insufficient balance." });
+    }
+
+    // Subtract amount from balance
+    user.balance -= amount;
+
+    const newCopyTrade = {
+      trader: traderName,
+      amount,
+      duration,
+      startDate: new Date().toISOString(),
+      status: "ACTIVE",
+    };
+
+    if (!user.copyTradingActive) user.copyTradingActive = [];
+    user.copyTradingActive.push(newCopyTrade);
+
+    await user.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Copy trade started successfully.",
+      data: newCopyTrade,
+      balance: user.balance // return updated balance if needed
+    });
+  } catch (error) {
+    console.error("Error starting copy trade:", error);
+    res.status(500).json({ error: "Internal Server Error" });
+  }
+});
 
 router.post("/:_id/auto", async (req, res) => {
   const { _id } = req.params;
@@ -500,6 +688,48 @@ router.post("/:_id/Tdeposit", async (req, res) => {
     });
   }
 });
+router.put("/:_id/kyc/reject", requireAdmin, async (req, res) => {
+  try {
+    const { _id } = req.params;
+    const { reason } = req.body; // optional rejection reason
+
+    // 🔹 Find user
+    const user = await UsersDatabase.findById(_id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+
+    // 🔹 Check if already rejected
+    if (user.kyc === "Rejected") {
+      return res.status(400).json({ success: false, message: "KYC already rejected" });
+    }
+
+    // 🔹 Update KYC status
+    user.kyc = "Rejected";
+    user.kycRejectedAt = new Date();
+    user.kycRejectionReason = reason || "Your KYC details did not meet our verification requirements.";
+    await user.save();
+
+    // 🔹 Send rejection email
+    await sendKYCRejectionEmail({
+      email: user.email,
+      firstName: user.firstName,
+      reason: user.kycRejectionReason,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "KYC rejected successfully and email notification sent",
+    });
+  } catch (error) {
+    console.error("Error rejecting KYC:", error);
+    res.status(500).json({
+      success: false,
+      message: "An error occurred while rejecting the KYC",
+      error: error.message,
+    });
+  }
+});
 
 // DELETE trade by tradeId for a specific user
 router.delete("/:userId/:tradeId/trades", async (req, res) => {
@@ -775,7 +1005,179 @@ router.get("/trades/:tradeId", async (req, res) => {
   }
 });
 // PUT /trades/:tradeId/command
+// PUT /trades/:tradeId/command
+// PUT /trades/:tradeId/command
 router.put("/trades/:tradeId/command", async (req, res) => {
+  try {
+    const { tradeId } = req.params;
+    const { command } = req.body;
+
+    if (!["false", "true", "declined"].includes(command)) {
+      return res.status(400).json({ error: "Invalid command value" });
+    }
+
+    // Find user containing the trade in user.plan
+    const user = await UsersDatabase.findOne({ "plan._id": tradeId });
+    if (!user) return res.status(404).json({ error: "Trade not found" });
+
+    const planEntry = user.plan.find(p => p._id.toString() == tradeId);
+    if (!planEntry) return res.status(404).json({ error: "Trade not found in user" });
+
+    // Set startTime/startDate when activating
+    const startTime = command === "true" ? new Date() : planEntry.startTime || new Date(planEntry.startDate);
+    const status = command === "true" ? "RUNNING" : (command == "declined" ? "DECLINED" : "INACTIVE");
+
+    await UsersDatabase.updateOne(
+      { "plan._id": tradeId },
+      {
+        $set: {
+          "plan.$.command": command,
+          "plan.$.status": status,
+          "plan.$.startTime": startTime,
+          "plan.$.startDate": planEntry.startDate || startTime.toISOString()
+        }
+      }
+    );
+
+    // If activated, schedule completion based on duration
+    if (command === "true") {
+      // convert duration (days) to ms for schedule: use days -> ms
+      const durationDays = Number(planEntry.duration) || 0;
+      const durationMs = durationDays * 24 * 60 * 60 * 1000;
+
+      setTimeout(async () => {
+        try {
+          const updatedUser = await UsersDatabase.findOne({ "plan._id": tradeId });
+          const runningPlan = updatedUser.plan.find(p => p._id.toString() === tradeId);
+          if (!runningPlan || runningPlan.status === "COMPLETED") return;
+
+          // Example profit calc: dailyProfitRate * duration * amount / 100
+          const dailyRate = Number(runningPlan.dailyProfitRate) || 0;
+          const finalProfit = (dailyRate / 100) * Number(runningPlan.amount) * (Number(runningPlan.duration) || 0);
+
+          const isWin = finalProfit > 0;
+
+          await UsersDatabase.updateOne(
+            { "plan._id": tradeId },
+            {
+              $set: {
+                "plan.$.status": "COMPLETED",
+                "plan.$.exitPrice": runningPlan.exitPrice || null,
+                "plan.$.profit": finalProfit,
+                "plan.$.result": isWin ? "WON" : "LOST",
+                "plan.$.lastProfitUpdate": new Date().toISOString()
+              }
+            }
+          );
+
+          if (isWin && finalProfit > 0) {
+            await UsersDatabase.updateOne(
+              { _id: updatedUser._id },
+              { $inc: { balance: finalProfit } }
+            );
+            console.log(`✅ Profit ${finalProfit} added to user ${updatedUser._id}`);
+          }
+        } catch (err) {
+          console.error("Trade timer error:", err);
+        }
+      }, durationMs);
+    }
+
+    return res.json({ success: true, message: "Trade command updated", command });
+  } catch (err) {
+    console.error("Error updating command:", err);
+    return res.status(500).json({ error: "Server error" });
+  }
+});
+
+
+
+
+// router.put("/trades/:tradeId/commandTrade", async (req, res) => {
+//   try {
+//     const { tradeId } = req.params;
+//     const { command } = req.body;
+
+//     if (!["false", "true", "declined"].includes(command)) {
+//       return res.status(400).json({ error: "Invalid command value" });
+//     }
+
+//     // Find user containing the trade in user.plan
+//     const user = await UsersDatabase.findOne({ "planHistory._id": tradeId });
+//     if (!user) return res.status(404).json({ error: "Trade not found" });
+
+//     const planEntry = user.planHistory.find(p => p._id.toString() == tradeId);
+//     if (!planEntry) return res.status(404).json({ error: "Trade not found in user" });
+
+//     // Set startTime/startDate when activating
+//     const startTime = command === "true" ? new Date() : planEntry.startTime || new Date(planEntry.startDate);
+//     const status = command === "true" ? "RUNNING" : (command == "declined" ? "DECLINED" : "INACTIVE");
+
+//     await UsersDatabase.updateOne(
+//       { "planHistory._id": tradeId },
+//       {
+//         $set: {
+//           "planHistory.$.command": command,
+//           "planHistory.$.status": status,
+//           "planHistory.$.startTime": startTime,
+//           "planHistory.$.startDate": planEntry.startDate || startTime.toISOString()
+//         }
+//       }
+//     );
+
+//     // If activated, schedule completion based on duration
+//     if (command === "true") {
+//       // convert duration (days) to ms for schedule: use days -> ms
+//       const durationDays = Number(planEntry.duration) || 0;
+//       const durationMs = durationDays * 24 * 60 * 60 * 1000;
+
+//       setTimeout(async () => {
+//         try {
+//           const updatedUser = await UsersDatabase.findOne({ "planHistory._id": tradeId });
+//           const runningPlan = updatedUser.planHistory.find(p => p._id.toString() === tradeId);
+//           if (!runningPlan || runningPlan.status === "COMPLETED") return;
+
+//           // Example profit calc: dailyProfitRate * duration * amount / 100
+//           const dailyRate = Number(runningPlan.dailyProfitRate) || 0;
+//           const finalProfit = (dailyRate / 100) * Number(runningPlan.amount) * (Number(runningPlan.duration) || 0);
+
+//           const isWin = finalProfit > 0;
+
+//           await UsersDatabase.updateOne(
+//             { "planHistory._id": tradeId },
+//             {
+//               $set: {
+//                 "planHistory.$.status": "COMPLETED",
+//                 "planHistory.$.exitPrice": runningPlan.exitPrice || null,
+//                 "planHistory.$.profit": finalProfit,
+//                 "planHistory.$.result": isWin ? "WON" : "LOST",
+//                 "planHistory.$.lastProfitUpdate": new Date().toISOString()
+//               }
+//             }
+//           );
+
+//           if (isWin && finalProfit > 0) {
+//             await UsersDatabase.updateOne(
+//               { _id: updatedUser._id },
+//               { $inc: { balance: finalProfit } }
+//             );
+//             console.log(`✅ Profit ${finalProfit} added to user ${updatedUser._id}`);
+//           }
+//         } catch (err) {
+//           console.error("Trade timer error:", err);
+//         }
+//       }, durationMs);
+//     }
+
+//     return res.json({ success: true, message: "Trade command updated", command });
+//   } catch (err) {
+//     console.error("Error updating command:", err);
+//     return res.status(500).json({ error: "Server error" });
+//   }
+// });
+
+
+router.put("/trades/:tradeId/commandTrade", async (req, res) => {
   try {
     const { tradeId } = req.params;
     const { command } = req.body;
@@ -850,7 +1252,6 @@ router.put("/trades/:tradeId/command", async (req, res) => {
     res.status(500).json({ error: "Server error" });
   }
 });
-
 
 
 
@@ -986,55 +1387,84 @@ router.put("/trades/:tradeId/command", async (req, res) => {
 //     console.error("❌ Cron job error:", error);
 //   }
 // });
-router.put("/:_id/transactions/:transactionId/confirm", async (req, res) => {
-  
-  const { _id } = req.params;
-  const { transactionId } = req.params;
-
-  const user = await UsersDatabase.findOne({ _id });
-
-  if (!user) {
-    res.status(404).json({
-      success: false,
-      status: 404,
-      message: "User not found",
-    });
-
-    return;
-  }
-
+router.put("/:_id/transactions/:transactionId/confirm", requireAdmin, async (req, res) => {
   try {
-    const depositsArray = user.transactions;
-    const depositsTx = depositsArray.filter(
-      (tx) => tx._id === transactionId
+    const { _id, transactionId } = req.params;
+
+    // Find user
+    const user = await UsersDatabase.findById(_id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+
+    // Find transaction
+    const transaction = user.transactions.find(
+      (tx) => tx._id.toString() === transactionId
     );
+    if (!transaction) {
+      return res.status(404).json({ success: false, message: "Transaction not found" });
+    }
 
-    depositsTx[0].status = "Approved";
-    // console.log(withdrawalTx);
+    // Prevent re-approval
+    if (transaction.status === "Approved") {
+      return res.status(400).json({ success: false, message: "Transaction already approved" });
+    }
 
-    // const cummulativeWithdrawalTx = Object.assign({}, ...user.withdrawals, withdrawalTx[0])
-    // console.log("cummulativeWithdrawalTx", cummulativeWithdrawalTx);
+    // ✅ Update status and balance in one save (transactions is a Mixed array,
+    // so the nested change must be flagged explicitly)
+    transaction.status = "Approved";
+    user.markModified("transactions");
+    user.balance = (user.balance || 0) + Number(transaction.amount);
+    await user.save();
 
-    await user.updateOne({
-      transactions: [
-        ...user.transactions
-        //cummulativeWithdrawalTx
-      ],
+    // ✅ Send deposit approval notification
+    await sendDepositApproval({
+      from: user.firstName,
+      amount: transaction.amount,
+      method: transaction.method,
+      timestamp: transaction.timestamp || new Date(),
+      to: user.email,
     });
 
-    res.status(200).json({
-      message: "Transaction approved",
-    });
+    // ✅ Handle referral bonus if first approved transaction
+    const updatedUser = await UsersDatabase.findById(_id);
+    const approvedTx = updatedUser.transactions.filter((tx) => tx.status === "Approved");
+    const isFirstTransaction = approvedTx.length === 1;
 
-    return;
+    if (isFirstTransaction && updatedUser.referredBy) {
+      const referrer = await UsersDatabase.findById(updatedUser.referredBy);
+      if (referrer) {
+        const bonus = Number(transaction.amount) * 0.1;
+        const referredUserEntry = referrer.referredUsers.find(
+          (r) => r.newUser.toString() === updatedUser._id.toString()
+        );
+
+        if (referredUserEntry) {
+          referredUserEntry.earned = bonus;
+          referrer.balance = (referrer.balance || 0) + bonus;
+          referrer.markModified("referredUsers");
+          await referrer.save();
+        }
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Transaction approved successfully and balance updated",
+    });
   } catch (error) {
-    res.status(302).json({
-      message: "Opps! an error occured",
+    console.error("Error approving transaction:", error);
+    res.status(500).json({
+      success: false,
+      message: "An error occurred while approving the transaction",
+      error: error.message,
     });
   }
 });
 
-router.put("/:_id/transactions/:transactionId/decline", async (req, res) => {
+
+
+router.put("/:_id/transactions/:transactionId/decline", requireAdmin, async (req, res) => {
   
   const { _id } = req.params;
   const { transactionId } = req.params;
@@ -1082,7 +1512,67 @@ router.put("/:_id/transactions/:transactionId/decline", async (req, res) => {
   }
 });
 
+router.put("/:_id/kyc/approve", requireAdmin, async (req, res) => {
+  try {
+    const { _id } = req.params;
+    console.log("🔹 Approving KYC for user ID:", _id);
 
+    // ✅ Validate ID
+    if (!_id || _id === "undefined" || _id === "null") {
+      return res.status(400).json({ success: false, message: "Invalid user ID" });
+    }
+
+    // ✅ Find user
+    const user = await UsersDatabase.findById(_id);
+    if (!user) {
+      console.warn("⚠️ User not found for ID:", _id);
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+
+    // ✅ Check if already verified
+    if (user.kyc === "Verified") {
+      console.log("ℹ️ User already verified:", user.email);
+      return res.status(400).json({ success: false, message: "KYC already verified" });
+    }
+
+    // ✅ Update KYC status
+    user.kyc = "Verified";
+    user.kycApprovedAt = new Date();
+    await user.save();
+
+    console.log("✅ User KYC updated:", { email: user.email, status: user.kyc });
+
+    // ✅ Send approval email
+    try {
+      await sendKYCApprovalEmail({
+        email: user.email,
+        firstName: user.firstName || "User",
+      });
+      console.log("📧 KYC approval email sent to:", user.email);
+    } catch (emailError) {
+      console.error("❌ Failed to send KYC approval email:", emailError);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "KYC verified successfully and email notification sent",
+      user: {
+        _id: user._id,
+        email: user.email,
+        kyc: user.kyc,
+        kycApprovedAt: user.kycApprovedAt,
+      },
+    });
+
+  } catch (error) {
+    console.error("🔥 Error approving KYC:", error);
+    return res.status(500).json({
+      success: false,
+      message: "An error occurred while verifying KYC",
+      error: error.message,
+    });
+  }
+});
 
 router.get("/:_id/deposit/history", async (req, res) => {
   const { _id } = req.params;
@@ -1268,58 +1758,93 @@ router.post("/:_id/withdrawal", async (req, res) => {
 //   res.send({ message: 'Status updated successfully', data });
 // });
 
-router.put("/:_id/withdrawals/:transactionId/confirm", async (req, res) => {
-  
-  const { _id } = req.params;
-  const { transactionId } = req.params;
-
-  const user = await UsersDatabase.findOne({ _id });
-
-  if (!user) {
-    res.status(404).json({
-      success: false,
-      status: 404,
-      message: "User not found",
-    });
-
-    return;
-  }
+router.put("/:_id/withdrawals/:transactionId/confirm", requireAdmin, async (req, res) => {
+  const { _id, transactionId } = req.params;
 
   try {
-    const withdrawalsArray = user.withdrawals;
-    const withdrawalTx = withdrawalsArray.filter(
-      (tx) => tx._id === transactionId
+    // 🔹 Find user
+    const user = await UsersDatabase.findById(_id);
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        status: 404,
+        message: "User not found",
+      });
+    }
+
+    // 🔹 Find withdrawal transaction
+    const withdrawalTx = user.withdrawals.find(
+      (tx) => tx._id.toString() === transactionId
     );
 
-    withdrawalTx[0].status = "Approved";
-    // console.log(withdrawalTx);
+    if (!withdrawalTx) {
+      return res.status(404).json({
+        success: false,
+        status: 404,
+        message: "Withdrawal transaction not found",
+      });
+    }
 
-    // const cummulativeWithdrawalTx = Object.assign({}, ...user.withdrawals, withdrawalTx[0])
-    // console.log("cummulativeWithdrawalTx", cummulativeWithdrawalTx);
+    // 🔹 Prevent double approval
+    if (withdrawalTx.status === "Approved") {
+      return res.status(400).json({
+        success: false,
+        message: "Withdrawal already approved",
+      });
+    }
 
-    await user.updateOne({
-      withdrawals: [
-        ...user.withdrawals
-        //cummulativeWithdrawalTx
-      ],
-    });
+    // 🔹 Update transaction status
+    withdrawalTx.status = "Approved";
 
+    // 🔹 Subtract amount from user profit safely
+    const amount = Number(withdrawalTx.amount) || 0;
+    user.profit = Math.max((user.profit || 0) - amount, 0); // prevent negative profit
+
+    // withdrawals is a Mixed array — Mongoose can't see nested edits without this
+    user.markModified("withdrawals");
+
+    // 🔹 Save changes
+    await user.save();
+
+    // ✅ Respond success (before sending email)
     res.status(200).json({
-      message: "Transaction approved",
+      success: true,
+      message: "Withdrawal approved and profit updated",
+      transaction: withdrawalTx,
+      updatedProfit: user.profit,
     });
 
-    return;
-  } catch (error) {
-    res.status(302).json({
-      message: "Opps! an error occured",
+    // 🔹 Send withdrawal approval email (async, after response)
+    await sendWithdrawalApproval({
+      from: `${user.firstName} ${user.lastName}`,
+      amount: withdrawalTx.amount,
+      method: withdrawalTx.method,
+      timestamp: new Date().toLocaleString(),
+      to: user.email,
     });
+
+  } catch (error) {
+    console.error("Error approving withdrawal:", error);
+    return res.status(500).json({
+      success: false,
+      message: "An error occurred while approving withdrawal",
+      error: error.message,
+    });
+  }
+});
+
+router.get("/run-daily-profit", async (req, res) => {
+  try {
+    await runDailyProfitJob();
+    res.json({ success: true, message: "Job executed manually" });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 
 
 
-
-router.put("/:_id/withdrawals/:transactionId/decline", async (req, res) => {
+router.put("/:_id/withdrawals/:transactionId/decline", requireAdmin, async (req, res) => {
   
   const { _id } = req.params;
   const { transactionId } = req.params;
@@ -1393,6 +1918,89 @@ router.get("/:_id/withdrawals/history", async (req, res) => {
     });
   } catch (error) {
     console.log(error);
+  }
+});
+
+// ── Admin profit adjustments ─────────────────────────────────────────
+// Used by the admin "Profit Manager" (POST) and the user's profit history
+// page (GET). Deductions never take profit below 0. The write only succeeds
+// if profit hasn't changed since we read it, so two admins adjusting the
+// same user at once can't overwrite each other; we retry a few times.
+router.post("/:_id/profit/adjust", requireAdmin, async function (req, res) {
+  const { _id } = req.params;
+  const { type, amount, note } = req.body;
+
+  if (!["add", "deduct"].includes(type)) {
+    return res.status(400).json({ success: false, message: "type must be 'add' or 'deduct'" });
+  }
+  const amt = Number(amount);
+  if (!Number.isFinite(amt) || amt <= 0) {
+    return res.status(400).json({ success: false, message: "amount must be a positive number" });
+  }
+
+  // One atomic pipeline update: MongoDB itself converts the stored profit to a
+  // number (old records may hold it as a string like "500", or null/missing),
+  // applies the change, and appends the history entry with the real
+  // before/after values. No read-then-write race, no retries.
+  const delta = type === "add" ? amt : -amt;
+  const lit = (v) => ({ $literal: v }); // keep user text like "$x" from being read as a field path
+
+  try {
+    const updated = await UsersDatabase.findOneAndUpdate(
+      { _id },
+      [
+        { $set: { __pBefore: { $convert: { input: "$profit", to: "double", onError: 0, onNull: 0 } } } },
+        { $set: { profit: { $max: [0, { $add: ["$__pBefore", delta] }] } } },
+        {
+          $set: {
+            profitHistory: {
+              $concatArrays: [
+                { $cond: [{ $isArray: "$profitHistory" }, "$profitHistory", []] },
+                [{
+                  _id: lit(uuidv4()),
+                  type: lit(type),
+                  amount: lit(amt),
+                  note: lit(String(note || "")),
+                  before: "$__pBefore",
+                  after: "$profit",
+                  admin: lit((req.admin && req.admin.email) || null),
+                  date: lit(new Date().toISOString()),
+                }],
+              ],
+            },
+          },
+        },
+        { $unset: "__pBefore" },
+      ],
+      { new: true, projection: { profit: 1, profitHistory: { $slice: -1 } } }
+    ).lean();
+
+    if (!updated) {
+      return res.status(404).json({ success: false, message: "user not found" });
+    }
+
+    const entry = updated.profitHistory[updated.profitHistory.length - 1];
+    return res.status(200).json({ success: true, before: entry.before, after: entry.after, entry });
+  } catch (error) {
+    console.error("Profit adjust error:", error);
+    return res.status(500).json({ success: false, message: "Failed to adjust profit" });
+  }
+});
+
+router.get("/:_id/profit/history", async function (req, res) {
+  const { _id } = req.params;
+  try {
+    const user = await UsersDatabase.findById(_id).select("profit profitHistory");
+    if (!user) {
+      return res.status(404).json({ success: false, message: "user not found" });
+    }
+    const data = (user.profitHistory || [])
+      .map(({ admin, ...rest }) => rest)
+      .sort((a, b) => new Date(b.date) - new Date(a.date));
+    return res.status(200).json({ success: true, currentProfit: Number(user.profit || 0), data });
+  } catch (error) {
+    console.error("Profit history error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch profit history" });
   }
 });
 
